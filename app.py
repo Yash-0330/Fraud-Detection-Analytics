@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import hashlib
 import warnings
 
 import joblib
@@ -31,6 +32,8 @@ LOGISTIC_PATH = MODELS_DIR / "logistic_regression.joblib"
 FOREST_PATH = MODELS_DIR / "random_forest.joblib"
 LOGISTIC_METRICS_PATH = MODELS_DIR / "logistic_metrics.json"
 FOREST_METRICS_PATH = MODELS_DIR / "random_forest_metrics.json"
+SCALER_PATH = MODELS_DIR / "scaler.joblib"
+RISK_REPORT_PATH = BASE_DIR / "reports" / "fraud_risk_report.csv"
 
 BG = "#0b1220"
 PANEL = "#131f33"
@@ -280,7 +283,7 @@ def load_dataset(path_string):
 
 @st.cache_resource(show_spinner="Loading trained models...")
 def load_models():
-    required = [PREPARED_PATH, LOGISTIC_PATH, FOREST_PATH]
+    required = [LOGISTIC_PATH, FOREST_PATH]
     missing = [str(p) for p in required if not p.exists()]
 
     if missing:
@@ -288,7 +291,7 @@ def load_models():
             "Missing required project files:\n" + "\n".join(missing)
         )
 
-    prepared = joblib.load(PREPARED_PATH)
+    prepared = joblib.load(PREPARED_PATH) if PREPARED_PATH.is_file() else {}
     logistic = joblib.load(LOGISTIC_PATH)
     forest = joblib.load(FOREST_PATH)
 
@@ -329,40 +332,50 @@ def to_dataframe(values, columns):
 try:
     prepared, logistic_model, forest_model = load_models()
 
-    if "X_test" not in prepared or "y_test" not in prepared:
-        raise ValueError(
-            "prepared_data.joblib must contain X_test and y_test."
-        )
-
     saved_names = prepared.get("feature_names")
-
-    if isinstance(prepared["X_test"], pd.DataFrame):
+    if isinstance(prepared.get("X_test"), pd.DataFrame):
         feature_names = list(prepared["X_test"].columns)
     elif saved_names is not None:
         feature_names = list(saved_names)
+    elif hasattr(forest_model, "feature_names_in_"):
+        feature_names = list(forest_model.feature_names_in_)
     else:
-        raise ValueError(
-            "Feature names are missing from prepared_data.joblib."
-        )
+        feature_names = ["Time"] + [f"V{i}" for i in range(1, 29)] + ["Amount"]
 
-    X_test_df = to_dataframe(prepared["X_test"], feature_names)
-    y_test = np.asarray(prepared["y_test"]).reshape(-1)
+    X_test_df = to_dataframe(prepared.get("X_test"), feature_names)
+    if X_test_df is None:
+        X_test_df = pd.DataFrame(columns=feature_names)
+    y_test = np.asarray(prepared.get("y_test", [])).reshape(-1)
     X_train_df = to_dataframe(prepared.get("X_train"), feature_names)
-
     if len(X_test_df) != len(y_test):
         raise ValueError("X_test and y_test row counts do not match.")
-
-    if len(X_test_df) == 0:
-        raise ValueError("The saved test dataset is empty.")
-
-    if hasattr(forest_model, "n_features_in_"):
-        if forest_model.n_features_in_ != len(feature_names):
-            raise ValueError(
-                "Random Forest feature count does not match the saved data."
-            )
+    if getattr(forest_model, "n_features_in_", len(feature_names)) != len(feature_names):
+        raise ValueError("Random Forest feature count does not match the saved data.")
 
     scaler = prepared.get("scaler")
+    if scaler is None and SCALER_PATH.is_file():
+        scaler = joblib.load(SCALER_PATH)
     df = load_dataset(str(DATA_PATH))
+    if df is None and not X_test_df.empty and {"Time", "Amount"}.issubset(feature_names):
+        df = X_test_df[["Time", "Amount"]].copy()
+        df["Class"] = y_test
+        analytics_source = "Held-out test dataset"
+    else:
+        analytics_source = "Local transaction dataset" if df is not None else "Saved test-set risk report"
+
+    saved_report = None
+    if RISK_REPORT_PATH.is_file():
+        try:
+            candidate = pd.read_csv(RISK_REPORT_PATH)
+            if {"Actual_Class", "Fraud_Probability"}.issubset(candidate.columns):
+                candidate = candidate.rename(columns={"Actual_Class": "Actual Class", "Fraud_Probability": "Fraud Probability"})
+                candidate = candidate[["Actual Class", "Fraud Probability"]].copy()
+                candidate = candidate.apply(pd.to_numeric, errors="coerce").dropna()
+                candidate = candidate[candidate["Actual Class"].isin([0, 1]) & candidate["Fraud Probability"].between(0, 1)]
+                if not candidate.empty:
+                    saved_report = candidate
+        except (OSError, ValueError, pd.errors.ParserError):
+            pass
 
     logistic_metrics = load_metrics(str(LOGISTIC_METRICS_PATH))
     forest_metrics = load_metrics(str(FOREST_METRICS_PATH))
@@ -455,6 +468,13 @@ def validate_csv(uploaded_file):
 
 def get_metric(metrics, key):
     value = metrics.get(key)
+    if value is None and key == "f1":
+        try:
+            precision = float(metrics["precision"])
+            recall = float(metrics["recall"])
+            value = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        except (KeyError, TypeError, ValueError):
+            pass
     if value is None:
         return np.nan
 
@@ -560,6 +580,21 @@ st.sidebar.caption(
     "Select operational thresholds using validation data."
 )
 
+if df is None:
+    st.sidebar.divider()
+    overview_file = st.sidebar.file_uploader("Optional labeled analytics CSV", type=["csv"], key="overview_data_upload", help="Provide Time, Amount and Class to explore a private dataset in this session.")
+    if overview_file is not None:
+        try:
+            overview_file.seek(0)
+            uploaded_analytics = pd.read_csv(overview_file, usecols=["Time", "Amount", "Class"])
+            uploaded_analytics = uploaded_analytics.apply(pd.to_numeric, errors="coerce")
+            if uploaded_analytics.empty or not np.isfinite(uploaded_analytics.to_numpy(dtype=float)).all() or not uploaded_analytics["Class"].isin([0, 1]).all():
+                raise ValueError("Supply finite numeric Time, Amount and binary Class values.")
+            df = uploaded_analytics
+            analytics_source = "Session-uploaded labeled dataset"
+        except Exception as exc:
+            st.sidebar.error(f"Analytics CSV could not be read: {exc}")
+
 if df is not None:
     st.sidebar.divider()
     st.sidebar.subheader("🔍 Analytics Filters")
@@ -605,7 +640,7 @@ if df is not None:
 
 else:
     filtered = None
-    st.sidebar.warning("Dataset not found: data/creditcard.csv")
+    st.sidebar.caption("Full transaction data is not bundled. Saved evaluation reports and CSV prediction remain available.")
 
 
 st.sidebar.divider()
@@ -648,7 +683,27 @@ with overview_tab:
     )
 
     if filtered is None:
-        st.warning("Place creditcard.csv inside your project's data folder.")
+        if saved_report is not None:
+            total = len(saved_report)
+            fraud_count = int((saved_report["Actual Class"] == 1).sum())
+            genuine_count = total - fraud_count
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Test transactions", f"{total:,}")
+            c2.metric("Genuine", f"{genuine_count:,}")
+            c3.metric("Fraud", f"{fraud_count:,}")
+            c4.metric("Observed fraud rate", f"{100 * fraud_count / total:.3f}%")
+            st.caption("Source: saved Random Forest test-set risk report. Probabilities in that report are rounded; this is not live transaction monitoring.")
+            class_summary = pd.DataFrame({"Class": ["Genuine", "Fraud"], "Transactions": [genuine_count, fraud_count]})
+            left, right = st.columns(2)
+            with left:
+                fig = px.pie(class_summary, names="Class", values="Transactions", hole=0.65, title="Test-set class composition", color_discrete_sequence=[CYAN, RED])
+                st.plotly_chart(style_chart(fig), width="stretch")
+            with right:
+                fig = px.histogram(saved_report, x="Fraud Probability", nbins=35, title="Saved risk-score distribution", color_discrete_sequence=[CYAN])
+                st.plotly_chart(style_chart(fig), width="stretch")
+        else:
+            st.info("Full transaction data is not bundled. Model Lab and Predictions are available.")
+        st.info("For amount and time analysis, upload a labeled CSV in the sidebar. No raw dataset is required for deployment.")
 
     elif filtered.empty:
         st.warning("No transactions match these filters. Adjust the sidebar.")
@@ -672,7 +727,7 @@ with overview_tab:
         c6.metric("Average Transaction Amount", f"{avg_amount:,.2f}")
 
         st.caption(
-            "All KPIs reflect the selected filters. "
+            f"Source: {analytics_source}. All KPIs reflect the selected filters. "
             "The dataset's Class column supplies the observed labels."
         )
 
@@ -837,10 +892,7 @@ with performance_tab:
     ]
 
     st.dataframe(
-        comparison.style.format(
-            {column: "{:.4f}" for column in metric_columns},
-            na_rep="N/A",
-        ),
+        comparison.round(4),
         width="stretch",
         hide_index=True,
     )
@@ -895,7 +947,7 @@ with risk_tab:
     section_heading(
         "TRANSACTION INVESTIGATION",
         "Risk Scoring Center",
-        "Score the held-out test set with Random Forest and flag transactions for review.",
+        "Review the held-out test set using Random Forest scores and flag transactions for review.",
     )
 
     st.caption(
@@ -903,17 +955,25 @@ with risk_tab:
         "Risk labels are illustrative categories."
     )
 
+    if X_test_df.empty and saved_report is None:
+        st.info("No test dataset or saved risk report is available. Use Predictions to score your own CSV.")
+    elif X_test_df.empty:
+        st.caption("Using the saved test-set probabilities (rounded), without exposing raw transaction features.")
     if st.button(
-        "⚡ Calculate Test-Set Risk Scores",
+        "⚡ Calculate Test-Set Risk Scores" if not X_test_df.empty else "Review Saved Test-Set Risk Scores",
         type="primary",
         key="calculate_risk",
+        disabled=X_test_df.empty and saved_report is None,
     ):
         try:
-            probabilities = fraud_probability(forest_model, X_test_df)
-
-            report = X_test_df.copy()
-            report["Actual Class"] = y_test
-            report["Fraud Probability"] = probabilities
+            if X_test_df.empty:
+                report = saved_report.copy()
+                probabilities = report["Fraud Probability"].to_numpy()
+            else:
+                probabilities = fraud_probability(forest_model, X_test_df)
+                report = X_test_df.copy()
+                report["Actual Class"] = y_test
+                report["Fraud Probability"] = probabilities
             report["Risk Level"] = [
                 risk_level(float(p)) for p in probabilities
             ]
@@ -1016,9 +1076,12 @@ with prediction_tab:
         "PCA values, and zero-filling will produce meaningless predictions."
     )
 
+    available_models = ["Random Forest"] + (["Logistic Regression"] if scaler is not None else [])
+    if scaler is None:
+        st.caption("Logistic Regression metrics are available. Scoring requires the original fitted scaler (models/scaler.joblib or prepared_data.joblib). Random Forest does not require scaling.")
     model_choice = st.selectbox(
         "Prediction model",
-        ["Random Forest", "Logistic Regression"],
+        available_models,
         key="prediction_model_choice",
     )
 
@@ -1055,7 +1118,7 @@ with prediction_tab:
 
                 current_signature = (
                     uploaded_file.name,
-                    uploaded_file.size,
+                    hashlib.sha256(uploaded_file.getvalue()).hexdigest(),
                     model_choice,
                 )
 
@@ -1216,13 +1279,12 @@ with shap_tab:
         background = background_source.sample(
             n=min(100, len(background_source)),
             random_state=42,
-        )
+        ) if not background_source.empty else None
 
         def build_explainer():
-            return shap.TreeExplainer(
-                forest_model,
-                data=background,
-            )
+            if background is None:
+                return shap.TreeExplainer(forest_model, feature_perturbation="tree_path_dependent")
+            return shap.TreeExplainer(forest_model, data=background)
 
         def normalize_shap_values(result, n_features):
             if isinstance(result, list):
@@ -1261,9 +1323,10 @@ with shap_tab:
 
             raise ValueError("SHAP base value is unavailable.")
 
+        source_options = (["Test dataset"] if not X_test_df.empty else []) + ["Last uploaded CSV"]
         explain_source = st.radio(
             "Explanation dataset",
-            ["Test dataset", "Last uploaded CSV"],
+            source_options,
             horizontal=True,
             key="shap_source",
         )
@@ -1277,13 +1340,14 @@ with shap_tab:
             explain_df = X_test_df
 
             if explain_source == "Last uploaded CSV":
-                st.warning(
-                    "No scored CSV is available yet. Showing test-set "
-                    "transactions."
-                )
+                st.info("Upload and score a compatible CSV in Predictions to enable individual SHAP explanations.")
 
         if explain_df.empty:
-            st.warning("No transactions are available to explain.")
+            st.caption("No feature rows are bundled with the cloud app. The chart below is Random Forest's built-in feature importance, not SHAP.")
+            if hasattr(forest_model, "feature_importances_"):
+                native_importance = pd.DataFrame({"Feature": feature_names, "Importance": forest_model.feature_importances_}).nlargest(15, "Importance").sort_values("Importance")
+                fig = px.bar(native_importance, x="Importance", y="Feature", orientation="h", title="Random Forest feature importance", color_discrete_sequence=[CYAN])
+                st.plotly_chart(style_chart(fig, 430), width="stretch")
         else:
             explain_index = st.number_input(
                 "Transaction row index",
@@ -1373,8 +1437,8 @@ with shap_tab:
                 key="run_global_shap",
             ):
                 with st.spinner("Calculating global feature importance..."):
-                    sample = X_test_df.sample(
-                        n=min(100, len(X_test_df)),
+                    sample = explain_df.sample(
+                        n=min(100, len(explain_df)),
                         random_state=42,
                     )
 
